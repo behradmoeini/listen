@@ -1,0 +1,150 @@
+name: Release
+
+# Builds the app from its private code and replaces the "latest" release. Started from the private
+# repo's scripts/release.sh. Never add a pull_request trigger here: this repo holds the signing key.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit; only main is published"
+        default: main
+      force:
+        description: "Build even when the app itself did not change"
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  LOG_KEY: ${{ secrets.LOG_KEY }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - name: Fetch the code
+        env: { CODE_KEY: "${{ secrets.CODE_KEY }}", CORE_KEY: "${{ secrets.CORE_KEY }}" }
+        run: bash .github/scripts/fetch-code.sh "${{ inputs.ref }}"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with: { distribution: temurin, java-version: '21' }
+      - uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
+        with: { add-job-summary: never }
+      - name: Unit tests
+        working-directory: code
+        run: >
+          bash ../.github/scripts/quiet.sh tests ./gradlew :composeApp:jvmTest -PisFullBuild=false
+          -Pkotlin.compiler.execution.strategy=in-process
+          "-Dorg.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC" --build-cache --console=plain
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: log-tests, path: logs/, retention-days: 3, if-no-files-found: ignore }
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      apk: ${{ steps.what.outputs.apk }}
+      commit: ${{ steps.what.outputs.commit }}
+      build: ${{ steps.what.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - name: Fetch the code
+        env:
+          CODE_KEY: ${{ secrets.CODE_KEY }}
+          CORE_KEY: ${{ secrets.CORE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BASE="$(gh release download latest -p listen-update.json -O - 2> /dev/null | jq -r '.commit // empty' || true)"
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || BASE=""
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+          BASE="$BASE" bash .github/scripts/fetch-code.sh "${{ inputs.ref }}"
+      - name: Look at what changed
+        id: what
+        working-directory: code
+        env: { FORCE: "${{ inputs.force }}", REF: "${{ inputs.ref }}" }
+        run: |
+          apk=true
+          if [ "$FORCE" != true ] && [ "$REF" = main ] && [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2> /dev/null; then
+            # Paths no Android build reads. A path not listed here counts as the app's.
+            git diff --name-only "$BASE" HEAD > "$RUNNER_TEMP/changed"
+            grep -vE '^(mcpServer|desktopApp|vivoAndroidApp|data|scripts|fastlane|asset|changelogs|\.claude)/|^\.github/(workflows|scripts|ISSUE_TEMPLATE)/|^[^/]*\.(sh|ps1|conf)$|\.md$' \
+              "$RUNNER_TEMP/changed" > "$RUNNER_TEMP/app" || apk=false
+            # Every update tells people what changed (the owner's rule, 2026-12-24).
+            if [ "$apk" = true ] && ! grep -qx '.github/whats-new.md' "$RUNNER_TEMP/changed"; then
+              echo "::error::Say in plain words what this update changes: rewrite the list in .github/whats-new.md"
+              exit 1
+            fi
+          fi
+          echo "Build the app: $apk"
+          # Builds up to 185 came from the old workflow; the number only ever grows.
+          { echo "apk=$apk"; echo "commit=$(git rev-parse HEAD)"; echo "build=$((200 + GITHUB_RUN_NUMBER))"; } >> "$GITHUB_OUTPUT"
+      - if: steps.what.outputs.apk == 'true'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with: { distribution: temurin, java-version: '21' }
+      - if: steps.what.outputs.apk == 'true'
+        uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
+        with: { add-job-summary: never }
+      - name: Build the APKs
+        if: steps.what.outputs.apk == 'true'
+        working-directory: code
+        env:
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+          APK_KEY_ALIAS: ${{ secrets.APK_KEY_ALIAS }}
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+          # The app compares these with listen-update.json; only main's builds carry them.
+          FORK_UPDATE_COMMIT: ${{ inputs.ref == 'main' && steps.what.outputs.commit || '' }}
+          FORK_BUILD_NUMBER: ${{ inputs.ref == 'main' && steps.what.outputs.build || '' }}
+        run: |
+          [ -n "$APK_KEYSTORE_BASE64" ] || { echo "::error::No signing key: installed apps could not update to this build"; exit 1; }
+          export APK_KEYSTORE_FILE="$RUNNER_TEMP/signing.jks"
+          base64 -d <<< "$APK_KEYSTORE_BASE64" > "$APK_KEYSTORE_FILE"
+          unset APK_KEYSTORE_BASE64
+          bash ../.github/scripts/quiet.sh apk ./gradlew :androidApp:assembleDebug -PisFullBuild=false \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            "-Dorg.gradle.jvmargs=-Xmx5g -XX:+UseParallelGC" --build-cache --console=plain
+          short="$(git rev-parse --short=7 HEAD)"; mkdir -p ../out
+          for abi in arm64-v8a armeabi-v7a universal; do
+            cp "androidApp/build/outputs/apk/debug/androidApp-$abi-debug.apk" "../out/listen-$abi-$short.apk"
+          done
+          signer="$("$(ls -d "$ANDROID_HOME"/build-tools/* | tail -1)/apksigner" verify --print-certs "../out/listen-universal-$short.apk" | sed -n 's/.*SHA-256 digest: //p' | head -1)"
+          [ "$signer" = 065808ae9bf24edcc940e61cf7911e3976c5a77b0b2dab8993280dd6c3736bcc ] || { echo "::error::Signed with another key"; exit 1; }
+      - if: steps.what.outputs.apk == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: listen, path: out/, retention-days: 1, compression-level: 0 }
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: log-build, path: logs/, retention-days: 3, if-no-files-found: ignore }
+
+  publish:
+    needs: [test, build]
+    if: inputs.ref == 'main' && needs.build.outputs.apk == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: { group: publish, cancel-in-progress: false }
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CODE_SHA: ${{ needs.build.outputs.commit }}
+      BUILD: ${{ needs.build.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - name: Fetch the list of changes
+        env: { CODE_KEY: "${{ secrets.CODE_KEY }}", CORE_KEY: "${{ secrets.CORE_KEY }}", CORE: "false" }
+        run: bash .github/scripts/fetch-code.sh "$CODE_SHA"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: listen, path: out }
+      # Not built here; the published one is carried over.
+      - run: gh release download latest -p simpmusic-mcp.zip -D out
+      - run: bash .github/scripts/publish-latest.sh out code

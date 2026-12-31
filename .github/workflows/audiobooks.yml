@@ -1,0 +1,113 @@
+name: Audiobook catalogue (weekly)
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publish even when a source lost a large part of its books"
+        type: boolean
+        default: false
+
+# Each job asks for what it needs. Actions are pinned to a commit, since a tag can be moved.
+permissions: {}
+
+concurrency:
+  group: audiobooks
+
+jobs:
+  # Reads other sites, so it can only read here. What it made goes to "commit" as files.
+  catalogue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Fetch the code
+        env: { CODE_KEY: "${{ secrets.CODE_KEY }}", CORE_KEY: "${{ secrets.CORE_KEY }}", CORE: "false" }
+        run: |
+          bash .github/scripts/fetch-code.sh main
+          # The published lists are the ones here; the scripts read and write code/data.
+          rsync -a --delete data/ code/data/
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Test the finder
+        working-directory: code
+        env: { LOG_KEY: "${{ secrets.LOG_KEY }}" }
+        run: |
+          bash ../.github/scripts/quiet.sh finds python scripts/audiobooks/test_finds.py
+          bash ../.github/scripts/quiet.sh known python scripts/audiobooks/test_known.py
+
+      - name: Build catalogue
+        working-directory: code
+        env: { LOG_KEY: "${{ secrets.LOG_KEY }}" }
+        run: |
+          bash ../.github/scripts/quiet.sh catalogue python scripts/audiobooks/build_catalog.py
+          rsync -a --delete data/ ../data/
+
+      - name: Check it against the published one
+        id: check
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          git show HEAD:data/audiobooks.json > "$RUNNER_TEMP/old.json" || rm -f "$RUNNER_TEMP/old.json"
+          if [ "$FORCE" != "true" ]; then
+            python .github/scripts/check_audiobooks.py "$RUNNER_TEMP/old.json" data/audiobooks.json
+          fi
+          # The date alone is not a change.
+          if [ -s "$RUNNER_TEMP/old.json" ] \
+            && [ "$(jq -S 'del(.updated)' "$RUNNER_TEMP/old.json" | sha256sum)" = "$(jq -S 'del(.updated)' data/audiobooks.json | sha256sum)" ] \
+            && [ -z "$(git status --porcelain -- data/audiobook_chapters data/audiobook_finds.json data/audiobook_known.json)" ]; then
+            echo "Nothing changed"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            mkdir -p out/data
+            cp -R data/audiobooks.json data/audiobook_chapters data/audiobook_finds.json data/audiobook_known.json out/data/
+          fi
+
+      - name: Hand over the catalogue
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: catalogue
+          path: out/
+          retention-days: 1
+
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: log-catalogue, path: logs/, retention-days: 3, if-no-files-found: ignore }
+
+  # The only job that can write to main. It runs nothing but this repo's own script.
+  commit:
+    needs: catalogue
+    if: needs.catalogue.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: catalogue
+          path: ${{ runner.temp }}/catalogue
+
+      - name: Commit the catalogue
+        run: |
+          jq -e '.books | length > 0' "$RUNNER_TEMP/catalogue/data/audiobooks.json"
+          .github/scripts/commit-data.sh "Update audiobook catalogue" "$RUNNER_TEMP/catalogue" data/audiobooks.json data/audiobook_chapters data/audiobook_finds.json data/audiobook_known.json
